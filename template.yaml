@@ -1,0 +1,118 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: UdaPlay v2 - video game research agent on Amazon Bedrock and AWS Lambda
+
+Parameters:
+  ChatModelId:
+    Type: String
+    Default: anthropic.claude-haiku-5-5
+    Description: Base Bedrock model ID, without a routing prefix
+  InferenceScope:
+    Type: String
+    Default: global
+    AllowedValues: [global, us, ca, eu, au, jp, in]
+    Description: Inference profile prefix. Sets where Bedrock may process requests
+  ModelExtraFields:
+    Type: String
+    Default: '{"thinking": {"type": "disabled"}}'
+    Description: Model-specific request fields as JSON. Use {} for models that reject this one
+  EmbedModelId:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+  TavilyParameterName:
+    Type: String
+    Default: /udaplay/tavily-api-key
+    AllowedPattern: ^/.+
+    Description: Name of the SSM SecureString that holds the Tavily API key
+
+Resources:
+  Api:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      Auth:
+        ApiKeyRequired: true
+        UsagePlan:
+          CreateUsagePlan: PER_API
+          Throttle:
+            RateLimit: 5
+            BurstLimit: 10
+          Quota:
+            Limit: 500
+            Period: DAY
+
+  AskFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: app.handler
+      Runtime: python3.13
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 28
+      LoggingConfig:
+        LogGroup: !Ref AskLogGroup
+      Environment:
+        Variables:
+          CHAT_MODEL_ID: !Sub ${InferenceScope}.${ChatModelId}
+          EMBED_MODEL_ID: !Ref EmbedModelId
+          MODEL_EXTRA_FIELDS: !Ref ModelExtraFields
+          SESSIONS_TABLE: !Ref SessionsTable
+          TAVILY_PARAMETER: !Ref TavilyParameterName
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            # Cross-Region inference needs the profile and the model behind it, in
+            # every destination Region. The ":::" ARN is for the global profile.
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource:
+                - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${InferenceScope}.${ChatModelId}
+                - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/${ChatModelId}
+                - !Sub arn:${AWS::Partition}:bedrock:::foundation-model/${ChatModelId}
+                - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbedModelId}
+            - Effect: Allow
+              Action: [dynamodb:Query, dynamodb:PutItem]
+              Resource: !GetAtt SessionsTable.Arn
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TavilyParameterName}
+      Events:
+        Ask:
+          Type: Api
+          Properties:
+            RestApiId: !Ref Api
+            Path: /ask
+            Method: post
+
+  SessionsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: session_id, AttributeType: S}
+        - {AttributeName: asked_at, AttributeType: S}
+      KeySchema:
+        - {AttributeName: session_id, KeyType: HASH}
+        - {AttributeName: asked_at, KeyType: RANGE}
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+  AskLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      RetentionInDays: 14
+
+Outputs:
+  AskUrl:
+    Value: !Sub https://${Api}.execute-api.${AWS::Region}.${AWS::URLSuffix}/prod/ask
+  ApiKeyId:
+    Description: Look up the key value with "aws apigateway get-api-key"
+    Value: !Ref ApiApiKey
+  SessionsTableName:
+    Value: !Ref SessionsTable
